@@ -1,16 +1,17 @@
 const cookies = require('cookie');
 const jwksRsa = require('jwks-rsa');
 const { logger, getTenantId, runAsSystem } = require('@librechat/data-schemas');
-const { CacheKeys, SystemRoles } = require('librechat-data-provider');
+const { CacheKeys, ErrorTypes, SystemRoles } = require('librechat-data-provider');
 const { Strategy: JwtStrategy, ExtractJwt } = require('passport-jwt');
 const {
   isEnabled,
   isTokenRetired,
   continueAfterBearerRetirement,
   findOpenIDUser,
-  getOpenIdEmail,
+  getOpenIdEmailEvidence,
+  confirmOpenIdEmailBinding,
   getOpenIdIssuer,
-  normalizeOpenIdIssuer,
+  isOpenIdIssuerMatch,
   buildAuthUserDocCacheKey,
   getAuthUserDocCacheMode,
   getCurrentCachedAuthUserDoc,
@@ -21,6 +22,7 @@ const {
   timeAuthUserLookup,
   getHttpsProxyAgent,
   isAccessTokenJwt,
+  getOpenIDBearerAudiences,
   math,
 } = require('@librechat/api');
 const { updateUser, findUser, isAgentTriggerPrincipalActive } = require('~/models');
@@ -35,17 +37,12 @@ function decodeJwtExpiry(token) {
   }
 }
 
-const parseOpenIdAudiences = () =>
-  (process.env.OPENID_AUDIENCE ?? '')
-    .split(',')
-    .map((value) => value.trim())
-    .filter(Boolean);
-
 const getOpenIdJwtAudience = () => {
-  const audiences = [process.env.OPENID_CLIENT_ID, ...parseOpenIdAudiences()].filter(Boolean);
-  const uniqueAudiences = [...new Set(audiences)];
-
-  return uniqueAudiences.length > 1 ? uniqueAudiences : uniqueAudiences[0];
+  const audiences = getOpenIDBearerAudiences(
+    process.env.OPENID_CLIENT_ID,
+    process.env.OPENID_AUDIENCE,
+  );
+  return audiences.length > 1 ? audiences : audiences[0];
 };
 
 /** The configured audiences a reused bearer is weighed against when deciding whether it is an access token */
@@ -53,38 +50,16 @@ const getOpenIdAudienceConfig = () => {
   const clientId = process.env.OPENID_CLIENT_ID;
   return {
     clientId,
-    resources: new Set(parseOpenIdAudiences().filter((audience) => audience !== clientId)),
+    resources: new Set(
+      getOpenIDBearerAudiences(undefined, process.env.OPENID_AUDIENCE).filter(
+        (audience) => audience !== clientId,
+      ),
+    ),
   };
 };
 
-const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-const issuerTemplateRegexCache = new Map();
-
-const issuerMatchesTemplate = (expectedIssuer, actualIssuer) => {
-  if (!expectedIssuer.includes('{tenantid}')) {
-    return false;
-  }
-
-  let regex = issuerTemplateRegexCache.get(expectedIssuer);
-  if (!regex) {
-    const escapedTemplate = expectedIssuer.split('{tenantid}').map(escapeRegExp).join('[^/]+');
-    regex = new RegExp(`^${escapedTemplate}$`);
-    issuerTemplateRegexCache.set(expectedIssuer, regex);
-  }
-  return regex.test(actualIssuer);
-};
-
-const isOpenIdIssuerAllowed = (payload, openIdConfig) => {
-  const actualIssuer = normalizeOpenIdIssuer(payload?.iss);
-  const expectedIssuer = normalizeOpenIdIssuer(openIdConfig.serverMetadata().issuer);
-
-  if (!actualIssuer || !expectedIssuer) {
-    return false;
-  }
-
-  return actualIssuer === expectedIssuer || issuerMatchesTemplate(expectedIssuer, actualIssuer);
-};
+const isOpenIdIssuerAllowed = (payload, openIdConfig) =>
+  isOpenIdIssuerMatch(openIdConfig.serverMetadata().issuer, payload?.iss);
 
 const getAuthUserDocCacheStore = () => getLogStores(CacheKeys.AUTH_USER_DOC);
 
@@ -193,7 +168,7 @@ const openIdJwtLogin = (openIdConfig) => {
           : await timeAuthUserLookup(() =>
               findOpenIDUser({
                 findUser,
-                email: payload ? getOpenIdEmail(payload) : undefined,
+                ...getOpenIdEmailEvidence(payload, 'openIdJwtLogin'),
                 openidId: payload?.sub,
                 openidIssuer,
                 idOnTheSource: payload?.oid,
@@ -226,6 +201,17 @@ const openIdJwtLogin = (openIdConfig) => {
                   message: 'Account deletion is in progress',
                   code: 'ACCOUNT_DELETION_IN_PROGRESS',
                 });
+                return;
+              }
+              if (
+                !(await confirmOpenIdEmailBinding(
+                  lookupResult,
+                  payload?.sub,
+                  openidIssuer,
+                  updateUser,
+                ))
+              ) {
+                done(null, false, { message: ErrorTypes.AUTH_FAILED });
                 return;
               }
               /** Absent on the full doc means local user; null skips getUserPrincipals' fallback lookup */

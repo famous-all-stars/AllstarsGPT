@@ -12,8 +12,10 @@ import { getDefaultStore } from 'jotai';
 import { useNavigate } from 'react-router-dom';
 import { useRecoilState, useSetRecoilState } from 'recoil';
 import {
+  request,
   apiBaseUrl,
   ErrorTypes,
+  dataService,
   SystemRoles,
   setTokenHeader,
   isSystemRoleName,
@@ -26,7 +28,13 @@ import type * as t from 'librechat-data-provider';
 import type { ReactNode } from 'react';
 import {
   clearTTSCache,
+  isLoginRoute,
   isSafeRedirect,
+  isLogoutPending,
+  markLogoutPending,
+  clearLogoutPending,
+  retryLogout,
+  waitForLogoutRetry,
   setTTSCacheOwner,
   getPostLoginRedirect,
   clearPostLoginRedirect,
@@ -49,6 +57,7 @@ import {
 import { resetChatFilterSessionAtom } from '~/components/Conversations/chatFilters';
 import { TAuthConfig, TUserContext, TAuthContext, TResError } from '~/common';
 import { resetFacetsAtom } from '~/components/Conversations/facets';
+import { resetMCPStateAtom } from '~/store/mcp';
 import useTimeout from './useTimeout';
 import store from '~/store';
 
@@ -66,6 +75,7 @@ if (import.meta.hot) {
  * path the other was wired into. */
 const endSessionClientState = (): void => {
   getDefaultStore().set(resetChatFilterSessionAtom);
+  getDefaultStore().set(resetMCPStateAtom);
   getDefaultStore().set(resetFacetsAtom);
   clearRetainedFileDeletions();
   clearComposerDraftStorage();
@@ -73,6 +83,9 @@ const endSessionClientState = (): void => {
   clearTitleGenerationState();
   void clearTTSCache();
 };
+const retryPendingLogout = (): void => retryLogout((signal) => dataService.logout({ signal }));
+/** The share page recovers a 401 without a bearer; a pending logout must stop that refresh. */
+request.setLogoutPendingCheck(isLogoutPending);
 /** `document.prerendering` is not yet part of TypeScript's DOM types. */
 const isPrerendering = (): boolean =>
   (document as Document & { prerendering?: boolean }).prerendering === true;
@@ -86,6 +99,31 @@ const getLoginErrorText = (error: TResError): string | undefined => {
     : error?.message;
 };
 
+const useAuthRoles = (isAuthenticated: boolean, userRoleName: string) => {
+  const isCustomRole = isAuthenticated && !!userRoleName && !isSystemRoleName(userRoleName);
+  const { data: userRole = null } = useGetRole(SystemRoles.USER, {
+    enabled: !!(isAuthenticated && userRoleName),
+  });
+  const { data: adminRole = null } = useGetRole(SystemRoles.ADMIN, {
+    enabled: isAuthenticated && userRoleName === SystemRoles.ADMIN,
+  });
+  const { data: customRole = null } = useGetRole(isCustomRole ? userRoleName : '_', {
+    enabled: isCustomRole,
+  });
+  return { userRole, adminRole, customRole, isCustomRole };
+};
+
+const RoleQueryPriority = ({
+  isAuthenticated,
+  userRoleName,
+}: {
+  isAuthenticated: boolean;
+  userRoleName: string;
+}) => {
+  useAuthRoles(isAuthenticated, userRoleName);
+  return null;
+};
+
 const AuthContextProvider = ({
   authConfig,
   children,
@@ -94,6 +132,7 @@ const AuthContextProvider = ({
   children: ReactNode;
 }) => {
   const isExternalRedirectRef = useRef(false);
+  const logoutRetriedRef = useRef(false);
   const prerenderRefreshDeferredRef = useRef(false);
   const [user, setUser] = useRecoilState(store.user);
   const logoutRedirectRef = useRef<string | undefined>(undefined);
@@ -104,17 +143,10 @@ const AuthContextProvider = ({
   const setQueriesEnabled = useSetRecoilState<boolean>(store.queriesEnabled);
 
   const userRoleName = user?.role ?? '';
-  const isCustomRole = isAuthenticated && !!user?.role && !isSystemRoleName(user.role);
-
-  const { data: userRole = null } = useGetRole(SystemRoles.USER, {
-    enabled: !!(isAuthenticated && (user?.role ?? '')),
-  });
-  const { data: adminRole = null } = useGetRole(SystemRoles.ADMIN, {
-    enabled: !!(isAuthenticated && user?.role === SystemRoles.ADMIN),
-  });
-  const { data: customRole = null } = useGetRole(isCustomRole ? userRoleName : '_', {
-    enabled: isCustomRole,
-  });
+  const { userRole, adminRole, customRole, isCustomRole } = useAuthRoles(
+    isAuthenticated,
+    userRoleName,
+  );
 
   const navigate = useNavigate();
 
@@ -196,6 +228,8 @@ const AuthContextProvider = ({
         navigate(`/login/2fa?tempToken=${tempToken}`, { replace: true });
         return;
       }
+      /** Only now has the server issued new session cookies; a challenge or a failure did not. */
+      clearLogoutPending();
       setError(undefined);
       const redirect =
         getPostLoginRedirect(new URLSearchParams(window.location.search)) ?? '/c/new';
@@ -217,6 +251,7 @@ const AuthContextProvider = ({
   });
   const { mutate: logoutMutate } = useLogoutUserMutation({
     onSuccess: (data) => {
+      clearLogoutPending();
       if (data.redirect) {
         /** data.redirect is the IdP's end_session_endpoint URL: an absolute URL generated
          * server-side from trusted IdP metadata (not user input), so isSafeRedirect is bypassed.
@@ -237,6 +272,8 @@ const AuthContextProvider = ({
       });
     },
     onError: (error) => {
+      /** The refresh cookie may have survived; keep this browser signed out until it is gone. */
+      markLogoutPending();
       endSessionClientState();
       doSetError((error as Error).message);
       setUserContext({
@@ -267,6 +304,7 @@ const AuthContextProvider = ({
         getPostLoginRedirect(new URLSearchParams(window.location.search)) ?? '/c/new';
       /** The enrollment credential has done its job; do not leave it live in the tab. */
       clearTwoFactorSetupToken();
+      clearLogoutPending();
       setUser(authenticatedUser);
       setToken(authenticatedToken);
       setTokenHeader(authenticatedToken);
@@ -298,9 +336,15 @@ const AuthContextProvider = ({
 
   const userQuery = useGetUserQuery({ enabled: !!(token ?? '') });
 
+  /** Returns the wait for a logout retry in flight, so the form stays submitting until then. */
   const login = useCallback(
-    (data: t.TLoginUser) => {
-      loginMutate(data);
+    (data: t.TLoginUser): void | Promise<void> => {
+      const wait = waitForLogoutRetry();
+      if (!wait) {
+        loginMutate(data);
+        return;
+      }
+      return wait.then(() => loginMutate(data));
     },
     [loginMutate],
   );
@@ -318,6 +362,26 @@ const AuthContextProvider = ({
       if (!prerenderRefreshDeferredRef.current) {
         prerenderRefreshDeferredRef.current = true;
         document.addEventListener('prerenderingchange', () => silentRefresh(), { once: true });
+      }
+      return;
+    }
+    /** A failed logout may have left the refresh cookie behind: refreshing would sign the account
+     * back in, so the browser stays signed out and the logout is retried once per load. The check
+     * also drops a mark that a later sign-in replaced, and then the refresh runs. */
+    if (isLogoutPending()) {
+      if (!logoutRetriedRef.current) {
+        logoutRetriedRef.current = true;
+        retryPendingLogout();
+      }
+      endSessionClientState();
+      setIsAuthReady(true);
+      if (isRequiredTwoFactorSetupRoute()) {
+        return;
+      }
+      /** On a login route, buildLoginRedirectUrl() returns plain /login and would drop the
+       * page's redirect_to; the user is already where they need to be. */
+      if (authConfig?.optional !== true && !isLoginRoute()) {
+        navigate(buildLoginRedirectUrl());
       }
       return;
     }
@@ -500,7 +564,13 @@ const AuthContextProvider = ({
     ],
   );
 
-  return <AuthContext.Provider value={memoedValue}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider value={memoedValue}>
+      {/* Query subscriptions commit child-first; enqueue permissions before descendant discovery. */}
+      <RoleQueryPriority isAuthenticated={isAuthenticated} userRoleName={userRoleName} />
+      {children}
+    </AuthContext.Provider>
+  );
 };
 
 const useAuthContext = () => {

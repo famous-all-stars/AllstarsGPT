@@ -9,6 +9,7 @@ import {
 } from 'librechat-data-provider';
 import type { CodeEnvFile, ToolSessionMap, CodeSessionContext } from '@librechat/agents';
 import type { Types } from 'mongoose';
+import type { SkillInstructionLocation } from './skills';
 import type { ServerRequest } from '~/types';
 import {
   extractFileContent,
@@ -26,16 +27,21 @@ import {
   type CodeApiRateLimitBudget,
   withCodeApiUploadRecovery,
 } from '~/utils';
+import {
+  formatSkillInstructions,
+  resolveSkillInstructionLocation,
+  SKILL_FILE_PREFIX,
+} from './skills';
 import { seedCodeFilesIntoSessions, type CodeExecutionProfileRoute } from './codeFilesSession';
 import { ContentFilterError, isContentFilterError } from '~/middleware/contentFilter';
 import { getCodeExecutionRouteKey, type CodeExecutionContext } from './execution';
 import { assertSkillFileContentAllowed } from '~/skills/protection';
+import { getCodeFileLocation } from '~/files/code/priming';
 import { createSkillContentDigest } from './compatibility';
 import { getLookupConcurrency } from '~/utils/concurrency';
 import { extractInvokedSkillsFromPayload } from './run';
 import { resolveDownloadPath } from '~/storage/path';
 import { mapWithConcurrency } from '~/utils/promise';
-import { SKILL_FILE_PREFIX } from './skills';
 
 const MAX_INSPECTABLE_SKILL_FILE_BYTES = 10 * 1024 * 1024;
 /** Bounds buffered bytes in flight: at most this many files of up to the cap above. */
@@ -244,11 +250,15 @@ async function collectSkillUploadFiles(
     }
     signal.throwIfAborted();
   }
-  for (const result of streamResults) {
+  for (const [index, result] of streamResults.entries()) {
     if (result.status === 'fulfilled' && result.value) {
       filesToUpload.push(result.value);
     } else if (result.status === 'rejected') {
-      logger.error('[primeSkillFiles] Failed to get stream:', getSafeErrorMetadata(result.reason));
+      /* The path belongs in the message: the default console format drops metadata. */
+      logger.error(
+        `[primeSkillFiles] Failed to get stream for "${skillFiles[index].relativePath}":`,
+        getSafeErrorMetadata(result.reason),
+      );
     }
   }
 
@@ -722,7 +732,10 @@ export interface PrimeInvokedSkillsDeps {
   getSessionInfo?: PrimeSkillFilesParams['getSessionInfo'];
   checkIfActive?: PrimeSkillFilesParams['checkIfActive'];
   updateSkillFileCodeEnvIds?: PrimeSkillFilesParams['updateSkillFileCodeEnvIds'];
-  codeExecutionContext?: PrimeSkillFilesParams['codeExecutionContext'];
+  codeExecutionContext?: PrimeSkillFilesParams['codeExecutionContext'] &
+    Pick<CodeExecutionContext, 'environmentType' | 'codeWorkspace'>;
+  /** Explicit code-file root used when formatting skill bodies across multi-profile priming. */
+  skillInstructionLocation?: SkillInstructionLocation;
   rateLimitBudget?: CodeApiRateLimitBudget;
 }
 
@@ -786,10 +799,12 @@ export async function primeInvokedSkills(
     version: number;
     fileCount: number;
   }> = [];
+  const instructionLocation =
+    deps.skillInstructionLocation ?? getCodeFileLocation(deps.codeExecutionContext);
   for (const r of resolveResults) {
     if (r.status === 'fulfilled' && r.value) {
       assertStoredSkillBodyAllowed(r.value, deps.req);
-      skills.set(r.value.name, r.value.body);
+      skills.set(r.value.name, formatSkillInstructions(r.value, instructionLocation));
       resolvedSkills.push(r.value);
     } else if (r.status === 'rejected') {
       logger.warn('[primeInvokedSkills] Skill resolution failed:', getSafeErrorMetadata(r.reason));
@@ -1018,6 +1033,7 @@ export async function primeInvokedSkillsForProfiles(
     deps.req.config?.endpoints?.agents?.codeApiMaxRetryWaitMs,
   );
 
+  const skillInstructionLocation = resolveSkillInstructionLocation(deps.executionProfiles);
   const profileResults = await Promise.all(
     deps.executionProfiles.map(async (profile) => ({
       profile,
@@ -1025,6 +1041,7 @@ export async function primeInvokedSkillsForProfiles(
         ...deps,
         codeEnvAvailable: true,
         codeExecutionContext: profile.codeExecutionContext,
+        skillInstructionLocation,
         updateSkillFileCodeEnvIds: deps.updateSkillFileCodeEnvIds,
         rateLimitBudget,
         signal: deps.signal,

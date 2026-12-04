@@ -4,7 +4,10 @@ const {
   requirePreAuthTenantContext,
   createSetBalanceConfig,
   requireTwoFactorSetupToken,
+  requireTwoFactorSetupSignOutToken,
   createTwoFactorManagementLimiter,
+  clearCloudFrontCookies,
+  createLogoutCookieClearing,
   forceRefreshCloudFrontAuthCookies,
   blockTwoFactorDisableWhenRequired,
   requireTwoFactorSetupAcknowledgementToken,
@@ -38,6 +41,7 @@ const {
   confirm2FASetupWithTempToken,
   acknowledge2FASetup,
   finalize2FASetup,
+  cancel2FASetup,
 } = require('~/server/controllers/auth/TwoFactorAuthController');
 const { logoutController } = require('~/server/controllers/auth/LogoutController');
 const { loginController } = require('~/server/controllers/auth/LoginController');
@@ -56,6 +60,7 @@ const twoFactorManagementLimiter = createTwoFactorManagementLimiter({
   getAppConfig: () => getAppConfig({ baseOnly: true }),
   store: limiterCache('two_factor_management_user_limiter'),
 });
+const clearLogoutCookies = createLogoutCookieClearing({ clearCloudFrontCookies });
 const getCloudFrontAuthCookieRefreshResult = (req, res) => {
   const warmedResult = req.cloudFrontAuthCookieRefreshResult;
   if (warmedResult && (warmedResult.attempted || !warmedResult.enabled)) {
@@ -67,7 +72,13 @@ const getCloudFrontAuthCookieRefreshResult = (req, res) => {
 
 const ldapAuth = !!process.env.LDAP_URL && !!process.env.LDAP_USER_SEARCH_BASE;
 //Local
-router.post('/logout', middleware.requireJwtAuth, logoutController);
+router.post(
+  '/logout',
+  middleware.requireSameOrigin,
+  clearLogoutCookies,
+  middleware.requireJwtAuth,
+  logoutController,
+);
 router.post(
   '/login',
   requirePreAuthTenantContext,
@@ -159,6 +170,17 @@ router.post(
   middleware.checkBan,
   requireTwoFactorSetupFinalizationToken,
   finalize2FASetup,
+);
+router.post(
+  '/2fa/setup/cancel',
+  requirePreAuthTenantContext,
+  middleware.requireSameOrigin,
+  middleware.setTwoFactorTempUser,
+  middleware.twoFactorSetupLimiter,
+  middleware.checkBan,
+  requireTwoFactorSetupSignOutToken,
+  middleware.blockRetiredSetupToken,
+  cancel2FASetup,
 );
 router.post(
   '/2fa/verify-temp',
